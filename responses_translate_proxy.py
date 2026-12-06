@@ -55,15 +55,44 @@ class ProtocolMismatchError(Exception):
         super().__init__("protocol mismatch")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep upstream redirects visible to the client instead of following them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def handle(self):
+        """Treat clients closing an idle keep-alive socket as a normal disconnect.
+
+        BaseHTTPRequestHandler reads the next request line after completing a
+        response when HTTP/1.1 keep-alive is active. Browsers and clients may
+        close that socket first; on Windows, recv_into can then raise
+        ConnectionResetError and socketserver would otherwise print a traceback.
+        """
+        try:
+            super().handle()
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+
+    def __getattr__(self, name):
+        # BaseHTTPRequestHandler normally returns 501 for unrecognized verbs.
+        # Forward them too, so future ghc-proxy endpoints are not blocked here.
+        if name.startswith("do_"):
+            method = name[3:]
+            return lambda: self._proxy_body_method(method)
+        raise AttributeError(name)
 
     def do_POST(self):
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length) if content_length else b""
 
-        if self.path not in ("/v1/chat/completions", "/chat/completions"):
-            self._send_json_error(404, "not_found", f"Unsupported path: {self.path}")
+        request_path = self.path.partition("?")[0]
+        if request_path not in ("/v1/chat/completions", "/chat/completions"):
+            self._proxy_to_ghc_proxy("POST", body=body)
             return
 
         try:
@@ -647,19 +676,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path in ("/v1/models", "/models"):
-            try:
-                req = urllib.request.Request(f"{GHC_PROXY}/v1/models")
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    body = resp.read()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-            except Exception as e:
-                self._send_json_error(502, "upstream_error", f"Failed to fetch models: {e}")
-        elif self.path in ("/", "/health", "/healthz"):
+        if self.path == "/healthz":
+            # Keep an explicit local liveness endpoint. /health belongs to
+            # ghc-proxy and is consumed by its dashboard to populate status.
             body = b'{"status":"ok","upstream":"' + GHC_PROXY.encode() + b'"}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -676,7 +695,108 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         else:
-            self._send_json_error(404, "not_found", f"Unsupported path: {self.path}")
+            # All non-local endpoints (including /, /dashboard, /requests,
+            # /metrics/dashboard, /v1/models, and unknown future routes) are
+            # passed through without path or query rewriting.
+            self._proxy_body_method("GET")
+
+    def do_HEAD(self):
+        self._proxy_to_ghc_proxy("HEAD")
+
+    def do_PUT(self):
+        self._proxy_body_method("PUT")
+
+    def do_PATCH(self):
+        self._proxy_body_method("PATCH")
+
+    def do_DELETE(self):
+        self._proxy_body_method("DELETE")
+
+    def do_TRACE(self):
+        self._proxy_body_method("TRACE")
+
+    def do_OPTIONS(self):
+        self._proxy_body_method("OPTIONS")
+
+    def _proxy_body_method(self, method):
+        content_length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(content_length) if content_length else b""
+        self._proxy_to_ghc_proxy(method, body=body)
+
+    def _proxy_to_ghc_proxy(self, method, body=None):
+        """Forward a non-translated HTTP request to ghc-proxy unchanged.
+
+        The original request target (including its query string), method,
+        body, authorization and end-to-end headers are preserved. Hop-by-hop
+        headers are removed because this proxy terminates one HTTP connection
+        and creates another.
+        """
+        connection_tokens = {
+            token.strip().lower()
+            for token in self.headers.get("Connection", "").split(",")
+            if token.strip()
+        }
+        hop_by_hop = {
+            "connection", "keep-alive", "proxy-authenticate",
+            "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade",
+        }
+        request_headers = {}
+        for key, value in self.headers.items():
+            lower_key = key.lower()
+            if lower_key in hop_by_hop or lower_key in connection_tokens or lower_key in ("host", "content-length"):
+                continue
+            request_headers[key] = value
+
+        url = f"{GHC_PROXY}{self.path}"
+        request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
+        if body is not None:
+            request.add_header("Content-Length", str(len(body)))
+
+        try:
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            upstream = opener.open(request, timeout=120)
+        except urllib.error.HTTPError as e:
+            # HTTP errors (including redirects) are valid upstream responses;
+            # relay their status and body instead of converting them to 502.
+            upstream = e
+        except Exception as e:
+            self._send_json_error(502, "upstream_error", f"Failed to reach ghc-proxy: {e}")
+            return
+
+        try:
+            status = getattr(upstream, "code", None) or upstream.getcode()
+            content_length = upstream.headers.get("Content-Length")
+            upstream_connection_tokens = {
+                token.strip().lower()
+                for token in upstream.headers.get("Connection", "").split(",")
+                if token.strip()
+            }
+            no_body = method == "HEAD" or status in (204, 304)
+            self.send_response(status)
+            for key, value in upstream.headers.items():
+                lower_key = key.lower()
+                if lower_key in hop_by_hop or lower_key in upstream_connection_tokens or lower_key == "content-length":
+                    continue
+                self.send_header(key, value)
+            if content_length is not None:
+                self.send_header("Content-Length", content_length)
+            elif not no_body:
+                # urllib decodes upstream chunked framing. Close-delimit this
+                # response so streaming endpoints still work without buffering.
+                self.close_connection = True
+                self.send_header("Connection", "close")
+            self.end_headers()
+            if not no_body:
+                while True:
+                    chunk = upstream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            upstream.close()
 
     def log_message(self, format, *args):
         pass  # suppress default stderr logging; keep stdout banner only

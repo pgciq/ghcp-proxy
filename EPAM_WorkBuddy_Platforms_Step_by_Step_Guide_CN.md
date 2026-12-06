@@ -34,6 +34,7 @@
 2. 查看当前内部模型清单，记录所选模型的准确 ID 和所支持的 API 协议（Chat Completions 或 Responses）。
 3. 阅读 [ghc-proxy 仓库](https://github.com/MartinForReal/ghc-proxy) 的最新 README，按当前说明安装、授权并启动。
 4. 仅当模型协议与 WorkBuddy 接入协议不匹配时，使用公司认可的 [本地转译代理仓库](https://github.com/pgciq/ghcp-proxy)。按仓库 README 获取脚本、依赖和启动方法，不使用未经确认的旧命令。
+5. 将 `start-ghc-proxy-with-translate.bat`、`responses_translate_proxy.py` 和 `stop-ghc-proxy-with-translate.bat` 放在 `ghc-proxy.exe` 同一目录下，再运行启动脚本。启动脚本会启动 ghc-proxy 和转译代理；使用结束或需要重启时，运行 `stop-ghc-proxy-with-translate.bat` 停止这两个代理进程。
 
 典型本机链路：
 

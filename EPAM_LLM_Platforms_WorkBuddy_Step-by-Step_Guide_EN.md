@@ -45,13 +45,15 @@ Some GHCP models use the Chat Completions API, while others (including `gpt-6.1-
 
 If your model requires Responses API translation, obtain the approved `ghc-proxy` and WorkBuddy translation-proxy package from the team or the designated internal repository. Follow its README or runbook for installation and startup. Do not copy another colleague's credentials or run an unreviewed proxy script.
 
+Place `start-ghc-proxy-with-translate.bat`, `responses_translate_proxy.py`, and `stop-ghc-proxy-with-translate.bat` in the same directory as `ghc-proxy.exe`. Run the start script to launch both ghc-proxy and the translation proxy. When finished, or before restarting them, run `stop-ghc-proxy-with-translate.bat`; it is used to stop both proxy processes.
+
 When the approved configuration uses the standard local ports, the expected arrangement is:
 
 ```text
-WorkBuddy → local translation proxy (127.0.0.1:8315) → ghc-proxy (127.0.0.1:8314) → GHCP
+WorkBuddy -> local translation proxy (127.0.0.1:8315) -> ghc-proxy (127.0.0.1:8314) -> GHCP
 ```
 
-Use the actual ports and launch scripts specified by the approved package. Confirm that both required local processes are running before testing WorkBuddy.
+The translation proxy forwards non-model HTTP routes (including `/`, `/dashboard`, `/requests`, `/metrics/dashboard`, and `/health`) to ghc-proxy. Its local `/healthz` endpoint is only a liveness check; the dashboard's status values come from ghc-proxy. Use the actual ports and launch scripts specified by the approved package. Confirm that both required local processes are running before testing WorkBuddy.
 
 ### Step 3 — Add the model in WorkBuddy
 
@@ -61,13 +63,15 @@ Use the actual ports and launch scripts specified by the approved package. Confi
    - **Protocol / API type:** `openai-chat-completions`
    - **Base URL:** `http://127.0.0.1:8315/v1`
    - **Model ID:** the exact model ID from the internal model list
-   - **API key:** the credential or approved local value specified by the company setup instructions; never reuse another person's key
+   - **API key:** WorkBuddy requires a non-empty value. Use the approved value for your setup; if the local proxy does not validate this field, a non-empty placeholder such as `local-proxy` is sufficient. Do not reuse another person's key.
 4. If the model uses Chat Completions directly, configure the endpoint and protocol prescribed by the current GHCP instructions instead of routing through the translator.
 5. Save the provider and select the model for a small test conversation.
 
+For this local proxy setup, `ghc-proxy` can store an API key in `%APPDATA%\ghc-tunnel\config.yaml`. This key is separate from the WorkBuddy `apiKey` field; the local proxy itself does not require WorkBuddy to send it. Do not put personal upstream credentials in a shared guide.
+
 ### Example WorkBuddy model configuration
 
-This example follows the supplied GHCP configuration. Replace the API key placeholder with your own approved credential; do not copy a real key from a colleague.
+This example uses `local-proxy` as a non-secret placeholder for the WorkBuddy-required `apiKey` field. Use the approved value for your setup if your local proxy validates the field; do not copy a real key from a colleague.
 
 ```json
 {
@@ -75,7 +79,7 @@ This example follows the supplied GHCP configuration. Replace the API key placeh
   "name": "gpt@ghcp",
   "vendor": "openai",
   "url": "http://127.0.0.1:8315/v1/chat/completions",
-  "apiKey": "ghcp-<YOUR_KEY>",
+  "apiKey": "local-proxy",
   "supportsToolCall": true,
   "supportsImages": true,
   "supportsReasoning": false,
@@ -91,8 +95,8 @@ Use this URL only when it matches the local proxy and route configured on your w
 
 - Test a short plain-text prompt first.
 - If you need tool calling, test it with a harmless, approved example.
-- Keep the proxy running for as long as WorkBuddy needs it.
-- Use the supplied stop procedure when you are finished, if the package provides one.
+- Keep both proxy processes running for as long as WorkBuddy needs them.
+- When finished, or before restarting, run `stop-ghc-proxy-with-translate.bat` to stop both proxy processes.
 - If a request hangs during streaming, check that the approved proxy version is current; the translation proxy should close streamed connections correctly rather than leave the client waiting on a keep-alive connection.
 
 ---
